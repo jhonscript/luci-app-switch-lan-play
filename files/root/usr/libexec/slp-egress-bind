@@ -1,0 +1,103 @@
+#!/bin/sh
+# switch-lan-play egress binder (monitor daemon).
+#
+# Keeps each configured instance's relay traffic pinned to its chosen egress WAN
+# so two instances reach the same relay from different public IPs. lan-play uses
+# an unconnected UDP socket, so its egress is pinned with a source-port ip rule
+# routed through a per-WAN routing table.
+#
+# Runs as its own procd service (slp-egress), completely separate from the
+# switchlanplay init, so it never interferes with switchlanplay's start/stop or
+# LuCI "Save & Apply". It re-checks periodically and re-pins automatically when a
+# daemon restarts (its source port changes) - no manual step needed.
+
+. /lib/functions.sh
+
+EGRESS_PRIO=95
+EGRESS_TABLE_BASE=900
+EGRESS_TABLE_MAX=920
+INTERVAL="${SLP_EGRESS_INTERVAL:-10}"
+
+_slp_resolve() {
+    resolveip -4 "$1" 2>/dev/null || \
+        nslookup "$1" 2>/dev/null | awk '/Name:/{f=1} f&&/Address/{print $NF}'
+}
+
+_slp_udp_ports_of_pid() {
+    local pid="$1" ino hx
+    for ino in $(ls -l /proc/$pid/fd 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\]/\1/p'); do
+        hx=$(awk -v i="$ino" 'NR>1 && $10==i {split($2,a,":"); print a[2]}' /proc/net/udp 2>/dev/null)
+        [ -n "$hx" ] && printf '%d\n' "0x$hx"
+    done
+}
+
+# Gateway currently used to reach a device, from any routing table (works with
+# or without mwan3).
+_slp_gw_for_dev() {
+    ip route show table all 2>/dev/null | \
+        grep -E "^default .* dev ${1}( |\$|\t)" | \
+        grep -oE "via [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" | head -1 | awk '{print $2}'
+}
+
+_pinned_sports() {  # sports currently pinned to a given table (sorted)
+    ip rule show 2>/dev/null | grep "lookup $1" | grep -oE "sport [0-9]+" | \
+        awk '{print $2}' | sort -n | tr '\n' ' '
+}
+
+_maintain_one() {
+    local ifname egress_if bind_table relay_host table gw pid want have p rip
+
+    config_get ifname "$1" ifname
+    config_get egress_if "$1" egress_interface
+    config_get bind_table "$1" bind_table
+    config_get relay_host "$1" relay_server_host
+
+    if [ -n "$bind_table" ]; then
+        table="$bind_table"
+    elif [ -n "$egress_if" ]; then
+        table="$_SLP_NEXT_TABLE"
+        [ "$table" -le "$EGRESS_TABLE_MAX" ] || return 0
+        _SLP_NEXT_TABLE=$((table + 1))
+        gw=$(_slp_gw_for_dev "$egress_if")
+        if [ -n "$gw" ]; then
+            ip route replace default via "$gw" dev "$egress_if" table "$table" 2>/dev/null
+        else
+            ip route replace default dev "$egress_if" table "$table" 2>/dev/null
+        fi
+    else
+        return 0
+    fi
+
+    [ -n "$ifname" ] || return 0
+    pid=$(pgrep -f "netif $ifname" | head -1)
+    have=$(_pinned_sports "$table")
+
+    if [ -z "$pid" ]; then
+        # daemon not running: drop any stale pins for this table
+        for p in $have; do
+            ip rule del from all ipproto udp sport "$p" lookup "$table" priority $EGRESS_PRIO 2>/dev/null
+        done
+        return 0
+    fi
+
+    want=$(_slp_udp_ports_of_pid "$pid" | sort -n | tr '\n' ' ')
+    [ -n "$want" ] || return 0
+    [ "$want" = "$have" ] && return 0    # already pinned correctly
+
+    for p in $have; do ip rule del from all ipproto udp sport "$p" lookup "$table" priority $EGRESS_PRIO 2>/dev/null; done
+    for p in $want; do ip rule add from all ipproto udp sport "$p" lookup "$table" priority $EGRESS_PRIO 2>/dev/null; done
+    for rip in $(_slp_resolve "$relay_host"); do conntrack -D -d "$rip" >/dev/null 2>&1; done
+    logger -t slp-egress "pinned netif $ifname [$want] -> table $table${egress_if:+ (dev $egress_if)}"
+}
+
+maintain() {
+    _SLP_NEXT_TABLE=$EGRESS_TABLE_BASE
+    config_load switchlanplay
+    config_foreach _maintain_one switch-lan-play
+}
+
+# Run one pass immediately, then keep them in sync.
+while :; do
+    maintain
+    sleep "$INTERVAL"
+done

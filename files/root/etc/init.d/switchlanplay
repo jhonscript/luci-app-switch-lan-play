@@ -6,26 +6,33 @@ USE_PROCD=1
 
 start_instance()
 {
-    local enable ifname relay_server_host relay_server_port pmtu
+    local enable ifname relay_server_host relay_server_port pmtu broadcast
     config_get_bool enable "$1" enable 0
     config_get ifname "$1" ifname
     config_get relay_server_host "$1" relay_server_host
     config_get relay_server_port "$1" relay_server_port
     config_get pmtu "$1" pmtu 0
+    config_get_bool broadcast "$1" broadcast 0
 
     [ "$enable" -eq 1 ] || return
 
-    procd_open_instance
-    if [ "$pmtu" -gt 0 ]; then
-        procd_set_param command lan-play \
-            --relay-server-addr "$relay_server_host:$relay_server_port" \
-            --netif "$ifname" \
-            --pmtu "$pmtu"
-    else
-        procd_set_param command lan-play \
-            --relay-server-addr "$relay_server_host:$relay_server_port" \
-            --netif "$ifname"
+    procd_open_instance "$1"
+
+    local cmd="lan-play --relay-server-addr $relay_server_host:$relay_server_port"
+
+    if [ -n "$ifname" ] && [ "$ifname" != "all" ]; then
+        cmd="$cmd --netif $ifname"
     fi
+
+    if [ "$pmtu" -gt 0 ]; then
+        cmd="$cmd --pmtu $pmtu"
+    fi
+
+    if [ "$broadcast" -eq 1 ]; then
+        cmd="$cmd --broadcast"
+    fi
+
+    procd_set_param command /bin/sh -c "$cmd"
     procd_set_param respawn
     procd_close_instance
 }

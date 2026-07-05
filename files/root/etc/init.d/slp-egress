@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# Egress binder service for switch-lan-play. Keeps each instance's relay traffic
+# pinned to its configured egress WAN. Runs separately from the switchlanplay
+# service on purpose (see /usr/libexec/slp-egress-bind).
+START=99
+USE_PROCD=1
+
+EGRESS_PRIO=95
+EGRESS_TABLE_BASE=900
+EGRESS_TABLE_MAX=920
+BINDER=/usr/libexec/slp-egress-bind
+
+start_service()
+{
+    [ -x "$BINDER" ] || return 0
+    procd_open_instance
+    procd_set_param command "$BINDER"
+    procd_set_param respawn
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+}
+
+stop_service()
+{
+    local line p t tbl
+    ip rule show 2>/dev/null | awk -F: -v pr=$EGRESS_PRIO '($1 + 0) == pr {print $2}' | while read -r line; do
+        p=$(echo "$line" | grep -oE "sport [0-9]+" | awk '{print $2}')
+        t=$(echo "$line" | grep -oE "lookup [0-9]+" | awk '{print $2}')
+        [ -n "$p" ] && [ -n "$t" ] && ip rule del from all ipproto udp sport "$p" lookup "$t" priority $EGRESS_PRIO 2>/dev/null
+    done
+    tbl=$EGRESS_TABLE_BASE
+    while [ "$tbl" -le "$EGRESS_TABLE_MAX" ]; do
+        ip route flush table "$tbl" 2>/dev/null
+        tbl=$((tbl + 1))
+    done
+}

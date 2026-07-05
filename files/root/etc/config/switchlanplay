@@ -1,7 +1,9 @@
 
-config run_server
-	option ifname 'lo'
+config switch-lan-play
+	option enable '0'
+	option ifname 'all'
+	option relay_server_host 'tekn0.net'
 	option relay_server_port '11451'
-	option relay_server_ip '119.51.174.208'
-	option sever_list '119.51.174.208:11451'
-
+	option pmtu '0'
+	option broadcast '0'
+	# option egress_interface 'eth0.2'   # optional: send this instance out a specific WAN
